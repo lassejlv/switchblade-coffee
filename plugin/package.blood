@@ -1,0 +1,6 @@
+/// Coffee plugin for Switchblade.
+Package {
+    name: "coffee"
+    caps: []
+    deps: [Dep { name: "plugin" }]
+}

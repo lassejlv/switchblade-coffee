@@ -1,0 +1,99 @@
+schema = 2
+abi = 1
+slug = "coffee"
+title = "Coffee"
+version = "0.1.0"
+icon = "bolt.fill"
+tint = "amber"
+wasm = "plugin.wasm"
+
+[capabilities]
+http = ["http://127.0.0.1:47391"]
+clipboard = "write"
+notify = true
+open = ["switchblade-coffee://"]
+
+[[commands]]
+name = "caffeinate"
+title = "Caffeinate"
+mode = "no-view"
+icon = "bolt.fill"
+keywords = ["coffee", "awake"]
+
+[[commands]]
+name = "decaffeinate"
+title = "Decaffeinate"
+mode = "no-view"
+icon = "bolt.slash.fill"
+keywords = ["coffee", "sleep"]
+
+[[commands]]
+name = "toggle"
+title = "Toggle Caffeinate"
+mode = "no-view"
+icon = "power"
+keywords = ["coffee", "awake"]
+
+[[commands]]
+name = "for"
+title = "Caffeinate for ..."
+mode = "view"
+icon = "timer"
+keywords = ["coffee", "duration"]
+
+[[commands.arguments]]
+name = "duration"
+placeholder = "Duration (e.g. 1h 30m)"
+optional = true
+
+[[commands]]
+name = "until"
+title = "Caffeinate Until"
+mode = "view"
+icon = "clock"
+keywords = ["coffee", "time"]
+
+[[commands.arguments]]
+name = "time"
+placeholder = "Time (e.g. 5pm)"
+optional = true
+
+[[commands]]
+name = "while"
+title = "Caffeinate While"
+mode = "view"
+icon = "app.badge"
+keywords = ["coffee", "app"]
+
+[[commands]]
+name = "schedule"
+title = "Schedule Caffeination"
+mode = "view"
+icon = "calendar"
+keywords = ["coffee"]
+
+[[commands]]
+name = "status"
+title = "Caffeinate Status"
+mode = "no-view"
+icon = "eye"
+keywords = ["coffee"]
+
+[[commands]]
+name = "menu-bar"
+title = "Caffeinate Status Menu Bar"
+mode = "no-view"
+icon = "menubar.rectangle"
+keywords = ["coffee", "icon"]
+
+[[commands]]
+name = "blockers"
+title = "Show Sleep Blockers"
+mode = "view"
+icon = "moon.zzz.fill"
+keywords = ["coffee", "awake", "sleep"]
+
+[[widgets]]
+name = "status"
+title = "Caffeination Status"
+refresh_s = 60

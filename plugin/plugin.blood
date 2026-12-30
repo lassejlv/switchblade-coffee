@@ -1,0 +1,456 @@
+/// Coffee for Switchblade. Views and commands only: the Coffee helper app keeps the Mac awake.
+namespace coffee
+
+priv const BASE_URL: str = "http://127.0.0.1:47391"
+priv const HELPER_URL: str = "switchblade-coffee://open"
+priv const RETRY_MS: u32 = 1000
+priv const MAX_RETRIES: u64 = 4
+priv const BLOCKER_REFRESH_MS: u32 = 5000
+priv const MAX_JSON_DEPTH: u64 = 16
+
+pub struct Call {
+    pub method: str
+    pub path: str
+    pub query: Vec<(str, str)> = []
+}
+
+pub struct Row {
+    pub id: str
+    pub name: str
+    pub note: str
+    pub state: str
+    pub detail: str
+    pub pid: str
+    pub stop: str
+    pub confirm: str
+    pub flagged: bool
+    pub paused: bool
+}
+
+pub struct State {
+    pub command: str = ""
+    pub widget: bool = false
+    pub no_view: bool = false
+    pub query: str = ""
+    pub submitted: str = ""
+    pub rows: Vec<Row> = []
+    pub preview: str = ""
+    pub hint: str = ""
+    pub title: str = ""
+    pub detail: str = ""
+    pub loading: bool = false
+    pub error: str = ""
+    pub fetch: Option<plugin.ReqId> = .None
+    pub fetch_call: Option<Call> = .None
+    pub act: Option<plugin.ReqId> = .None
+    pub act_call: Option<Call> = .None
+    pub retries: u64 = 0
+    pub retry_timer: Option<plugin.TimerId> = .None
+    pub refresh_timer: Option<plugin.TimerId> = .None
+}
+
+priv fn json_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    (try value.get(key)).ok()
+}
+
+priv fn json_str(value: std.json.Value, key: str) -> str {
+    match json_get(value, key) {
+        .Some(std.json.Value.Str { value: text }) => text.clone(),
+        _ => "",
+    }
+}
+
+priv fn json_bool(value: std.json.Value, key: str) -> bool {
+    match json_get(value, key) {
+        .Some(std.json.Value.Bool { value: flag }) => flag,
+        _ => false,
+    }
+}
+
+priv fn read_rows(root: std.json.Value, key: str) -> Vec<Row> {
+    let out: Vec<Row> = []
+    match json_get(root, key) {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0..items.len() {
+                let item = items[i]
+                let via = json_str(item, "via")
+                let summary = json_str(item, "summary")
+                let times = json_str(item, "times")
+                out.push(Row {
+                    id: json_str(item, "id"),
+                    name: json_str(item, "name"),
+                    note: if !times.is_empty() { times } else { via },
+                    state: if !summary.is_empty() { summary } else { json_str(item, "state") },
+                    detail: json_str(item, "detail"),
+                    pid: json_str(item, "pid"),
+                    stop: json_str(item, "stop"),
+                    confirm: json_str(item, "confirm"),
+                    flagged: json_bool(item, "system") || json_bool(item, "today"),
+                    paused: json_bool(item, "paused"),
+                })
+            }
+        }
+        _ => (),
+    }
+    out
+}
+
+priv fn send(call: Call) -> plugin.ReqId needs { plugin.Http } fails { plugin.Error } {
+    let query: Vec<plugin.QueryParam> = []
+    for pair in call.query {
+        query.push(plugin.QueryParam { name: pair.0.clone(), value: pair.1.clone() })
+    }
+    plugin.Http.send(plugin.HttpRequest {
+        method: call.method.clone(),
+        url: "$BASE_URL${call.path}",
+        query: move query,
+        headers: [plugin.Header { name: "X-Coffee", value: "1" }],
+    })?
+}
+
+priv fn start_fetch(mut s: State) needs { plugin.Http } {
+    let call = match s.command {
+        "while" => Call { method: "GET", path: "/apps" },
+        "until" => Call { method: "GET", path: "/days" },
+        "blockers" => Call { method: "GET", path: "/blockers" },
+        "schedule" => {
+            let text: str = if s.query == s.submitted { "" } else { s.query.clone() }
+            Call { method: "GET", path: "/schedules", query: [("text", text)] }
+        }
+        "status" => Call { method: "GET", path: "/status" },
+        _ => return,
+    }
+    if s.fetch is .Some(previous) { plugin.Http.cancel(previous) }
+    s.fetch_call = .Some(call.clone())
+    match try send(call) {
+        .Ok(id) => s.fetch = .Some(id),
+        .Err(err) => {
+            s.fetch = .None
+            s.error = err.message("Couldn't reach Coffee")
+        }
+    }
+}
+
+priv fn run(mut s: State, path: str, query: Vec<(str, str)>) needs { plugin.Http } {
+    if s.act is .Some(_) { return }
+    let call = Call { method: "POST", path: path.clone(), query: query.clone() }
+    s.act_call = .Some(call.clone())
+    s.error = ""
+    match try send(call) {
+        .Ok(id) => s.act = .Some(id),
+        .Err(err) => s.error = err.message("Couldn't reach Coffee"),
+    }
+}
+
+/// Close the panel for commands that finish there, so the message shows as a HUD.
+priv fn finish(s: State, message: str) needs { plugin.Shell, plugin.Notify } {
+    if s.no_view || s.command == "for" || s.command == "until" || s.command == "while" { plugin.Shell.close() }
+    plugin.Notify.toast(message)
+}
+
+/// Open the helper and try again shortly. Widgets refresh in the background, so they never open it.
+priv fn on_unreachable(mut s: State) needs { plugin.Shell, plugin.Notify, plugin.Timer } {
+    if !s.widget && s.retries < MAX_RETRIES {
+        let opened = if s.retries == 0 { (try plugin.Shell.open(HELPER_URL)).is_ok() } else { true }
+        s.retries += 1
+        if opened && (try plugin.Timer.after(RETRY_MS)).ok() is .Some(id) {
+            s.retry_timer = .Some(id)
+            return
+        }
+    }
+    s.loading = false
+    s.act_call = .None
+    s.fetch_call = .None
+    s.error = "Coffee isn't open. Install or open the Coffee app"
+    if s.no_view { plugin.Notify.toast(s.error) }
+}
+
+priv fn on_act_done(mut s: State, root: std.json.Value) needs { plugin.Http, plugin.Shell, plugin.Notify } {
+    let message = json_str(root, "message")
+    if json_bool(root, "ok") {
+        s.error = ""
+        if s.act_call is .Some(call) && call.path == "/schedules/add" { s.submitted = s.query.clone() }
+        finish(s, message)
+        start_fetch(mut s)
+    } else if s.no_view {
+        finish(s, message)
+    } else {
+        s.error = message
+    }
+    s.act_call = .None
+}
+
+priv fn on_fetch_done(mut s: State, root: std.json.Value) needs { plugin.Shell, plugin.Notify } {
+    s.loading = false
+    s.fetch_call = .None
+    let failure = json_str(root, "message")
+    if !failure.is_empty() {
+        s.error = failure
+        return
+    }
+    if s.command == "status" {
+        s.title = json_str(root, "title")
+        s.detail = json_str(root, "detail")
+        if !s.widget { finish(s, "${s.title}. ${s.detail}") }
+        return
+    }
+    s.preview = json_str(root, "preview")
+    s.hint = json_str(root, "hint")
+    s.rows = read_rows(root, match s.command {
+        "while" => "apps",
+        "until" => "days",
+        "schedule" => "schedules",
+        _ => "blockers",
+    })
+}
+
+priv fn launch(mut s: State, name: str, arg: str) needs { plugin.Http, plugin.Timer } {
+    s.command = name.clone()
+    s.no_view = name == "caffeinate" || name == "decaffeinate" || name == "toggle" || name == "status" || name == "menu-bar"
+    match name {
+        "caffeinate" => run(mut s, "/start", []),
+        "decaffeinate" => run(mut s, "/stop", []),
+        "toggle" => run(mut s, "/toggle", []),
+        "menu-bar" => run(mut s, "/menubar", []),
+        "for" => if !arg.is_empty() { run(mut s, "/start", [("duration", arg.clone())]) },
+        _ => {
+            s.loading = true
+            if name == "until" && !arg.is_empty() { run(mut s, "/start", [("time", arg.clone())]) }
+            start_fetch(mut s)
+        }
+    }
+    if name == "blockers" { s.refresh_timer = (try plugin.Timer.every(BLOCKER_REFRESH_MS)).ok() }
+}
+
+priv fn field(fields: Vec<plugin.FieldEntry>, id: str) -> str {
+    for entry in fields {
+        if entry.id == id {
+            return match entry.value {
+                .Text(text) => std.text.trim(text),
+                .Choice(choice) => choice.clone(),
+                .Bool(_) => "",
+            }
+        }
+    }
+    ""
+}
+
+pub fn on(mut s: State, ev: plugin.Event)
+    needs { plugin.Http, plugin.Shell, plugin.Clipboard, plugin.Notify, plugin.Timer }
+{
+    match ev {
+        .Launch { trigger, .. } => match trigger {
+            .Command { name, arg } => launch(mut s, name, std.text.trim(arg)),
+            .Widget { .. } => {
+                s.widget = true
+                s.command = "status"
+                start_fetch(mut s)
+            }
+            _ => (),
+        }
+        .Query { text, composing } => {
+            if composing || s.command != "schedule" { return }
+            s.query = std.text.trim(text)
+            s.error = ""
+            start_fetch(mut s)
+        }
+        .HttpDone { id, result } => {
+            let is_act = s.act == .Some(id)
+            if !is_act && s.fetch != .Some(id) { return }
+            if is_act { s.act = .None } else { s.fetch = .None }
+            match result {
+                .Ok(response) => match try std.json.decode_value_bytes(response.body, MAX_JSON_DEPTH) {
+                    .Ok(root) => {
+                        s.retries = 0
+                        if is_act { on_act_done(mut s, root) } else { on_fetch_done(mut s, root) }
+                    }
+                    .Err(_) => {
+                        s.loading = false
+                        s.error = "Port 47391 is used by another app"
+                        if s.no_view { plugin.Notify.toast(s.error) }
+                    }
+                },
+                .Err(_) => on_unreachable(mut s),
+            }
+        }
+        .Tick { id, .. } => {
+            if s.retry_timer == .Some(id) {
+                s.retry_timer = .None
+                if s.act is .None && s.act_call is .Some(call) { s.act = (try send(call)).ok() }
+                if s.fetch is .None && s.fetch_call is .Some(call) { s.fetch = (try send(call)).ok() }
+            } else if s.refresh_timer == .Some(id) && s.fetch is .None && s.fetch_call is .None {
+                start_fetch(mut s)
+            }
+        }
+        .Action { id, item_id } => {
+            if id == "caffeinate" {
+                run(mut s, "/start", [("pid", item_id.clone())])
+            } else if id == "add" {
+                run(mut s, "/schedules/add", [("text", s.query.clone())])
+            } else if id == "pause" || id == "resume" || id == "delete" {
+                run(mut s, "/schedules/$id", [("day", item_id.clone())])
+            } else if id == "stop" {
+                run(mut s, "/blockers/stop", [("id", item_id.clone())])
+            } else if id == "copy" {
+                for row in s.rows {
+                    if row.id == item_id && (try plugin.Clipboard.copy(row.pid)).is_ok() { plugin.Notify.toast("Copied PID") }
+                }
+            } else if id == "refresh" {
+                s.error = ""
+                start_fetch(mut s)
+            }
+        }
+        .Submit { fields } => if s.command == "for" {
+            run(mut s, "/start", [
+                ("hours", field(fields, "hours")),
+                ("minutes", field(fields, "minutes")),
+                ("seconds", field(fields, "seconds")),
+            ])
+        } else if s.command == "until" {
+            run(mut s, "/start", [("time", field(fields, "time")), ("day", field(fields, "day"))])
+        },
+        .Refresh { .. } => {
+            s.error = ""
+            start_fetch(mut s)
+        }
+        _ => (),
+    }
+}
+
+priv fn number_field(id: str, label: str) -> plugin.FormField {
+    .Text { id: id.clone(), label: label.clone(), placeholder: "0", value: "", error: "" }
+}
+
+priv fn draw_for(s: State) -> plugin.View {
+    plugin.form(
+        [number_field("hours", "Hours"), number_field("minutes", "Minutes"), number_field("seconds", "Seconds")],
+        title: "Caffeinate for",
+        submit_label: "Caffeinate",
+        error: s.error.clone(),
+    )
+}
+
+priv fn draw_until(s: State) -> plugin.View {
+    let options: Vec<plugin.ChoiceOption> = [plugin.ChoiceOption { value: "", label: "Next time it comes around" }]
+    for row in s.rows { options.push(plugin.ChoiceOption { value: row.id.clone(), label: row.name.clone() }) }
+    plugin.form(
+        [
+            .Text { id: "time", label: "Time", placeholder: "5pm or 17:30", value: "", error: "" },
+            .Dropdown { id: "day", label: "Day", options: move options, value: "", error: "" },
+        ],
+        title: "Caffeinate until",
+        submit_label: "Caffeinate",
+        error: s.error.clone(),
+    )
+}
+
+priv fn draw_while(s: State) -> plugin.View {
+    let items: Vec<plugin.ListItem> = []
+    for row in s.rows {
+        items.push(plugin.item(row.id, row.name, icon: "macwindow",
+            actions: [plugin.action("caffeinate", "Caffeinate While Running", icon: "bolt.fill")]))
+    }
+    plugin.list(
+        items: items,
+        placeholder: "Choose an app…",
+        filter: .Host,
+        loading: s.loading,
+        error: s.error.clone(),
+        empty: .Some(plugin.empty(if s.loading { "Looking for open apps…" } else { "No matching apps" }, icon: "macwindow")),
+    )
+}
+
+priv fn draw_schedule(s: State) -> plugin.View {
+    let sections: Vec<plugin.Section> = []
+    if !s.preview.is_empty() {
+        sections.push(plugin.section("New schedule", [plugin.item("new", s.preview, icon: "plus.circle", tint: "green",
+            actions: [plugin.action("add", "Set Schedule", icon: "calendar")])]))
+    } else if !s.hint.is_empty() {
+        sections.push(plugin.section("New schedule", [plugin.item("hint", s.hint, icon: "pencil", tint: "gray")]))
+    }
+    let today: Vec<plugin.ListItem> = []
+    let others: Vec<plugin.ListItem> = []
+    for row in s.rows {
+        let switch_action = if row.paused {
+            plugin.action("resume", "Resume Schedule", icon: "play.fill")
+        } else {
+            plugin.action("pause", "Pause Schedule", icon: "pause.fill")
+        }
+        let item = plugin.item(row.id, row.name,
+            subtitle: row.note.clone(),
+            icon: if row.paused { "pause.fill" } else { "calendar" },
+            tint: if row.state == "Running" { "green" } else if row.paused { "gray" } else { "amber" },
+            accessory: if row.flagged { "Today · ${row.state}" } else { row.state.clone() },
+            actions: [
+                switch_action,
+                plugin.action("delete", "Delete Schedule", icon: "trash", destructive: true, confirm: "Delete the ${row.name} schedule?"),
+            ])
+        if row.flagged { today.push(item) } else { others.push(item) }
+    }
+    if !today.is_empty() { sections.push(plugin.section("Today", today)) }
+    if !others.is_empty() { sections.push(plugin.section("Other days", others)) }
+    plugin.list(
+        sections: sections,
+        placeholder: "Monday and Tuesday from 12:00 to 14:00",
+        filter: .Plugin,
+        loading: s.loading,
+        error: s.error.clone(),
+        empty: .Some(plugin.empty(if s.loading { "Loading schedules…" } else { "No schedules yet" },
+            icon: "calendar", message: "Type the days and times, then press Return.")),
+    )
+}
+
+priv fn draw_blockers(s: State) -> plugin.View {
+    let blockers: Vec<plugin.ListItem> = []
+    let system: Vec<plugin.ListItem> = []
+    for row in s.rows {
+        let actions: Vec<plugin.Action> = []
+        if !row.stop.is_empty() {
+            actions.push(plugin.action("stop", row.stop, icon: "stop.circle", confirm: row.confirm.clone()))
+        }
+        actions.push(plugin.action("copy", "Copy PID", icon: "doc.on.doc"))
+        actions.push(plugin.action("refresh", "Refresh", icon: "arrow.clockwise"))
+        let item = plugin.item(row.id, row.name,
+            subtitle: row.note.clone(),
+            icon: if row.name == "Coffee" { "bolt.fill" } else if row.flagged { "gearshape" } else { "macwindow" },
+            tint: if row.name == "Coffee" { "amber" } else { "gray" },
+            keywords: [row.pid.clone()],
+            accessory: row.state.clone(),
+            detail: row.detail.clone(),
+            actions: actions)
+        if row.flagged { system.push(item) } else { blockers.push(item) }
+    }
+    let sections: Vec<plugin.Section> = []
+    if !blockers.is_empty() { sections.push(plugin.section("Keeping your Mac awake", blockers)) }
+    if !system.is_empty() { sections.push(plugin.section("macOS", system)) }
+    plugin.list(
+        sections: sections,
+        placeholder: "Filter by name or PID…",
+        filter: .Host,
+        loading: s.loading,
+        error: s.error.clone(),
+        detail: true,
+        empty: .Some(plugin.empty(if s.loading { "Checking…" } else { "Nothing keeps your Mac awake" }, icon: "moon.fill")),
+    )
+}
+
+pub fn draw(s: State) -> plugin.View {
+    if s.widget {
+        let failed = !s.error.is_empty()
+        return plugin.widget("Coffee",
+            value: if failed { "Not open" } else { s.title.clone() },
+            detail: if failed { "Press Return to start" } else { s.detail.clone() },
+            icon: if s.title == "Decaffeinated" || failed { "moon.fill" } else { "bolt.fill" },
+            loading: s.title.is_empty() && !failed,
+            command: "toggle",
+        )
+    }
+    match s.command {
+        "for" => draw_for(s),
+        "until" => draw_until(s),
+        "while" => draw_while(s),
+        "schedule" => draw_schedule(s),
+        "blockers" => draw_blockers(s),
+        _ => .None,
+    }
+}
